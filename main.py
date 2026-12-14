@@ -14,6 +14,7 @@ from astrbot.core.agent.message import TextPart
 from astrbot.core.message.components import At, Plain, Reply
 
 from .interest import Interest
+from .persona_resolver import resolve_persona
 from .sentiment import sentiment
 from .similarity import Similarity
 
@@ -347,6 +348,27 @@ class WakeLitePlugin(Star):
             _nonnegative_int(config.get("bot_msgs_maxlen", 15), 15),
         )
         self.wake_cd = _clamp_float(config.get("wake_cd", 0.5), 0.5, 0.0, 10.0)
+        # 免打扰时段：HH:MM-HH:MM 多段，支持跨午夜；时段内插件侧唤醒全停
+        quiet_raw = config.get("quiet_hours", []) or []
+        if not isinstance(quiet_raw, (list, tuple)):
+            quiet_raw = []
+        self._quiet_ranges: list[tuple[int, int]] = []
+        for item in quiet_raw:
+            match = re.match(
+                r"^\s*(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})\s*$", str(item)
+            )
+            if not match:
+                logger.warning(f"免打扰时段无法解析，已跳过: {item}")
+                continue
+            h1, m1, h2, m2 = (int(g) for g in match.groups())
+            start, end = h1 * 60 + m1, h2 * 60 + m2
+            if h1 > 23 or h2 > 23 or m1 > 59 or m2 > 59:
+                logger.warning(f"免打扰时段数值越界，已跳过: {item}")
+                continue
+            if start == end:
+                logger.warning(f"免打扰时段起止相同，已跳过: {item}")
+                continue
+            self._quiet_ranges.append((start, end))
         # 唤醒跟随：被唤醒后该会话进入一个「玩手机」窗口。窗口内不再追踪某个
         # 用户，而是对每条消息独立算概率：时间因子 × 消息距离因子。
         # 先消费旧分组里的跟随黑名单，再迁移/清空旧分组。
@@ -525,18 +547,11 @@ class WakeLitePlugin(Star):
             except Exception as e:
                 self._log(f"读取 conversation persona 失败 umo={umo}: {e}", event=event)
 
-            provider_settings = {}
-            try:
-                runtime_config = self.context.get_config(umo=umo) or {}
-                provider_settings = runtime_config.get("provider_settings", {}) or {}
-            except Exception:
-                provider_settings = {}
-
-            resolved, persona, _, _ = await self.persona_mgr.resolve_selected_persona(
+            resolved, persona = await resolve_persona(
+                self.persona_mgr,
                 umo=umo,
-                conversation_persona_id=conversation_persona_id,
                 platform_name=event.get_platform_name() if event else "",
-                provider_settings=provider_settings,
+                conversation_persona_id=conversation_persona_id,
             )
             if persona is None and resolved and resolved != "[%None]":
                 getter = getattr(self.persona_mgr, "get_persona_v3_by_id", None)
@@ -546,7 +561,10 @@ class WakeLitePlugin(Star):
             logger.warning(f"{self._log_prefix(event)} 获取人格失败 umo={umo}: {e}")
             try:
                 persona = await self.persona_mgr.get_default_persona_v3(umo)
-            except Exception:
+            except Exception as e:
+                logger.warning(
+                    f"{self._log_prefix(event)} 默认人格也获取失败 umo={umo}: {e}"
+                )
                 return None
         if isinstance(persona, dict):
             name = persona.get("name")
@@ -580,7 +598,10 @@ class WakeLitePlugin(Star):
         if self.use_chat_memory:
             records = await self._query_chat_memory(umo, conv_id, uid)
             if not records:
-                # chat_memory 没数据时尝试 AstrBot 自带兜底
+                # chat_memory 没数据时尝试 AstrBot 自带兜底（影响相关性质量，留痕）
+                logger.debug(
+                    f"{self._log_prefix()} chat_memory 无候选，回退自带历史 umo={umo}"
+                )
                 records = await self._read_astrbot_history(umo, conv_id)
             reread_records = records
             if self.history_scope == "group":
@@ -710,8 +731,10 @@ class WakeLitePlugin(Star):
             try:
                 # 统一格式：模块名段 + platform_id 段并存
                 return f"[WakeLite][platform:{event.get_platform_id()}]"
-            except Exception:
-                pass
+            except Exception as e:
+                logger.debug(
+                    f"[WakeLite] platform_id 取不到（{type(e).__name__}）"
+                )
         return "[WakeLite]"
 
     def _log(self, msg: str, event: AstrMessageEvent | None = None) -> None:
@@ -781,7 +804,10 @@ class WakeLitePlugin(Star):
             return False
         try:
             cfg = self.context.get_config(umo=event.unified_msg_origin) or {}
-        except Exception:
+        except Exception as e:
+            logger.debug(
+                f"{self._log_prefix(event)} wake_prefix 读取失败（{type(e).__name__}）"
+            )
             cfg = {}
         prefixes = cfg.get("wake_prefix", ["/"]) or []
         if isinstance(prefixes, str):
@@ -856,6 +882,21 @@ class WakeLitePlugin(Star):
                 event=event,
             )
         logger.info(f"{self._log_prefix(event)} {reason}")
+
+    def _in_quiet_hours(self, now_min: int | None = None) -> bool:
+        """当前是否处于免打扰时段（按宿主机本地时间；now_min 供测试注入）。"""
+        if not self._quiet_ranges:
+            return False
+        if now_min is None:
+            tm = time.localtime()
+            now_min = tm.tm_hour * 60 + tm.tm_min
+        for start, end in self._quiet_ranges:
+            if start < end:
+                if start <= now_min < end:
+                    return True
+            elif now_min >= start or now_min < end:  # 跨午夜
+                return True
+        return False
 
     def _follow_up_active(self, now: float, umo: str) -> bool:
         """当前是否处于该会话的跟随窗口内；过期即清。"""
@@ -998,6 +1039,14 @@ class WakeLitePlugin(Star):
     async def inject_wake_hint(self, event: AstrMessageEvent, req: ProviderRequest):
         """为智能唤醒追加临时提示；跟随窗口只注入拒绝工具、不加唤醒提示。"""
         source = event.get_extra("wakelite_wake_source", None)
+        # 免打扰时段开始后，wakelite 唤醒的排队请求全部放弃（非 wakelite 的 LLM 请求不受影响）
+        if source is not None and self._in_quiet_hours():
+            self._log(
+                f"免打扰时段，放弃 LLM 请求 umo={event.unified_msg_origin}",
+                event=event,
+            )
+            event.stop_event()
+            return
         # 窗口闸放行的消息：request 模式在 LLM 请求前终判
         if source == "window" and self.follow_up_window_gate == "request":
             umo = event.unified_msg_origin
@@ -1080,6 +1129,18 @@ class WakeLitePlugin(Star):
         """
         if not event.get_extra("wakelite_declined", False):
             if (
+                event.get_extra("wakelite_wake_source") is not None
+                and self._in_quiet_hours()
+            ):
+                umo = event.unified_msg_origin
+                self._log(
+                    f"免打扰时段开始，丢弃已生成的回复 umo={umo}",
+                    event=event,
+                )
+                event.clear_result()
+                event.stop_event()
+                return
+            if (
                 self.follow_up_enabled
                 and self.follow_up_window_gate == "response"
                 and event.get_extra("wakelite_wake_source") == "window"
@@ -1124,6 +1185,11 @@ class WakeLitePlugin(Star):
             return
 
         umo = event.unified_msg_origin
+
+        # 免打扰时段：插件侧唤醒全停（@/指令回复由核心处理，不受影响）
+        if self._in_quiet_hours():
+            self._log(f"免打扰时段，跳过唤醒判定 umo={umo}", event=event)
+            return
 
         # 会话消息流计数：每条消息 +1，供窗口的消息距离因子使用
         seq = self._session_msg_seq.get(umo, 0) + 1

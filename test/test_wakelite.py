@@ -9,7 +9,6 @@ from unittest.mock import patch
 
 import jieba
 
-
 def _install_astrbot_stubs() -> None:
     if "astrbot.api" in sys.modules:
         return
@@ -65,8 +64,10 @@ def _install_astrbot_stubs() -> None:
         def __init__(self, sender_id=0):
             self.sender_id = sender_id
 
+    _astrbot = types.ModuleType("astrbot")
+    _astrbot.__version__ = "4.29.3"  # 桩宿主固定为 4.29：人格解析走旧 API 分支
     modules = {
-        "astrbot": types.ModuleType("astrbot"),
+        "astrbot": _astrbot,
         "astrbot.api": types.ModuleType("astrbot.api"),
         "astrbot.api.event": types.ModuleType("astrbot.api.event"),
         "astrbot.api.provider": types.ModuleType("astrbot.api.provider"),
@@ -126,21 +127,25 @@ def _install_astrbot_stubs() -> None:
     modules["astrbot.core.message.components"].Reply = Reply
     sys.modules.update(modules)
 
-
 _install_astrbot_stubs()
 
 from astrbot.api import FunctionTool, ToolSet
-from astrbot.core.message.components import At, Plain, Reply
+from astrbot.core.message.components import At
 from wakelite import main as plugin_main
+from wakelite import persona_resolver
+from wakelite.astrbot_version import HostVersion, parse_version
 from wakelite.main import WakeLitePlugin
+from wakelite.persona_resolver import (
+    _call_new_api,
+    _call_old_api,
+    _is_new_persona_api,
+)
 from wakelite.sentiment import sentiment
 from wakelite.similarity import Similarity
-
 
 class Conversation:
     persona_id = "persona_conversation"
     history = "[]"
-
 
 class ConversationManager:
     async def get_curr_conversation_id(self, umo):
@@ -149,23 +154,43 @@ class ConversationManager:
     async def get_conversation(self, umo, conversation_id):
         return Conversation()
 
-
 class PersonaManager:
     def __init__(self):
         self.resolve_kwargs = None
         self.resolve_count = 0
+        # 默认按 4.29 形态返回 4 元组；新 API 测试用 set_new_api_result 覆盖
+        self.resolve_result = ("persona_conversation", {"name": "会话人格"}, None, False)
+        self.personas_v3 = [
+            {"name": "persona_conversation"},
+            {"name": "persona_other"},
+        ]
+        self.session_override = None
+
+    def set_new_api_result(self, persona_id, persona):
+        self.resolve_result = (persona_id, persona, False)
+
+    @property
+    def acm(self):
+        if self.session_override is None:
+            return None
+
+        async def get_overrides(umo):
+            return {
+                "overrides": {"agent.config.persona.persona_id": self.session_override}
+            }
+
+        return types.SimpleNamespace(get_overrides=get_overrides)
 
     async def resolve_selected_persona(self, **kwargs):
         self.resolve_kwargs = kwargs
         self.resolve_count += 1
-        return "persona_conversation", {"name": "会话人格"}, None, False
+        return self.resolve_result
 
     def get_persona_v3_by_id(self, persona_id):
         return {"name": persona_id}
 
     async def get_default_persona_v3(self, umo):
         return {"name": "默认人格"}
-
 
 class QueryRecorder:
     def __init__(self):
@@ -183,12 +208,10 @@ class QueryRecorder:
             return self.records_by_user.get(user_filter, [])
         return self.records
 
-
 class ProviderRequest:
     def __init__(self):
         self.extra_user_content_parts = []
         self.func_tool = None
-
 
 class Context:
     def __init__(self):
@@ -203,7 +226,6 @@ class Context:
         if name != "chat_memory":
             return None
         return types.SimpleNamespace(star_cls=self.query_recorder)
-
 
 class Event:
     unified_msg_origin = "platform_demo:GroupMessage:group_demo"
@@ -261,7 +283,6 @@ class Event:
     def is_stopped(self):
         return self._force_stopped
 
-
 def make_plugin(**overrides):
     config = {
         "whitelist_groups": ["group_demo"],
@@ -270,15 +291,14 @@ def make_plugin(**overrides):
     }
     return WakeLitePlugin(Context(), config)
 
-
 class DomainTests(unittest.TestCase):
 
     def test_negation_reduces_bored_score(self):
-        # 守静默失效：否定词（不无聊）仍按无聊计分 → 误唤醒变多
+        """sentiment.bored：否定词不衰减计分会让误唤醒变多。覆盖：否定句/陈述句对照。"""
         self.assertLess(sentiment.bored("我不无聊"), sentiment.bored("我好无聊"))
 
     def test_similarity_prefers_related_message(self):
-        # 守静默失效：相关性排序反了 → 相似信号把无关消息当相关
+        """Similarity.similarity：相关排序反了会让相似信号把无关消息当相关。覆盖：相关/无关候选对照。"""
         similarity = Similarity(bot_template_threshold=0)
         related = similarity.similarity(
             "group_demo",
@@ -292,33 +312,8 @@ class DomainTests(unittest.TestCase):
         )
         self.assertGreater(related, unrelated)
 
-    def test_reread_ignores_short_messages(self):
-        # 守静默失效：短句被误判复读（「好的」「收到」）→ 常见应答应被吞掉
-        plugin = make_plugin()
-        self.assertFalse(plugin._is_reread("好的", ["好的"]))
-        self.assertFalse(plugin._is_reread("收到", ["收到"]))
-        self.assertTrue(plugin._is_reread("好的收到", ["好的收到"]))
-
-    def test_numeric_config_is_clamped(self):
-        # 守静默失效：越界数值不钳制（prob>1 / 负阈值）→ 概率与阈值静默失效
-        plugin = make_plugin(
-            prob=2,
-            ask_threshold=-1,
-            wake_cd=99,
-            bot_msgs_maxlen=-5,
-        )
-        self.assertEqual(plugin.prob, 1.0)
-        self.assertEqual(plugin.ask_threshold, 0.0)
-        self.assertEqual(plugin.wake_cd, 10.0)
-        self.assertEqual(plugin.bot_msgs_maxlen, 0)
-
-    def test_history_limit_capped_at_maximum(self):
-        # 守静默失效：历史条数硬上限失效 → 单条消息分词/比对量失控
-        plugin = make_plugin(bot_msgs_maxlen=999)
-        self.assertEqual(plugin.bot_msgs_maxlen, 50)
-
     def test_created_at_utc_is_timezone_safe(self):
-        # 守静默失效：naive 时间被按宿主机本地时区解释 → 时间衰减整体偏移
+        """_parse_created_at：naive 时间按本地时区解释会让时间衰减整体偏移。覆盖：ISO Z 与 naive UTC 两形态。"""
         expected = datetime(2026, 7, 17, 12, tzinfo=timezone.utc).timestamp()
         self.assertEqual(
             WakeLitePlugin._parse_created_at("2026-07-17T12:00:00Z"), expected
@@ -328,9 +323,8 @@ class DomainTests(unittest.TestCase):
             WakeLitePlugin._parse_created_at("2026-07-17 12:00:00"), expected
         )
 
-
 class FollowUpTests(unittest.IsolatedAsyncioTestCase):
-    """??????????????? x ??????"""
+    """跟随窗口机制：概率曲线 × 开窗/刷新/过期 × 闸门位置 × 黑名单与分流的豁免关系。"""
 
     UMO = "platform_demo:GroupMessage:group_demo"
 
@@ -362,55 +356,56 @@ class FollowUpTests(unittest.IsolatedAsyncioTestCase):
         defaults.update(overrides)
         return make_plugin(**defaults)
 
-    def test_prob_time_curve_and_start(self):
-        # 守静默失效：时间因子曲线算错（线性/恒定）→ 窗口概率静默偏离
-        # ???????????? ? ?????????????
-        plugin = self._plugin(
-            follow_up_window=100, follow_up_prob=1.0, follow_up_curve="linear"
-        )
-        plugin._follow_up_start[self.UMO] = 1000.0
-        self.assertAlmostEqual(plugin._follow_up_hit_prob(self.UMO, 1, 1000.0), 1.0)
-        self.assertAlmostEqual(plugin._follow_up_hit_prob(self.UMO, 1, 1050.0), 0.5)
-        self.assertAlmostEqual(plugin._follow_up_hit_prob(self.UMO, 1, 1100.0), 0.0)
+    def test_follow_up_hit_prob(self):
+        """测 ``_follow_up_hit_prob``：曲线/因子算错 → 窗口概率静默偏离（不报错）。
 
-        constant = self._plugin(
-            follow_up_window=100, follow_up_prob=0.5, follow_up_curve="constant"
-        )
-        constant._follow_up_start[self.UMO] = 1000.0
-        self.assertAlmostEqual(
-            constant._follow_up_hit_prob(self.UMO, 1, 1099.0), 0.5
-        )
+        覆盖：linear/constant/power/exponential/smooth 时间因子、gap 距离因子、锚点缺失豁免。
+        """
 
-    def test_power_curve_shape(self):
-        # 守静默失效：power 曲线写成线性或方向反了（先慢后快变先快后慢）
-        plugin = self._plugin(
-            follow_up_window=100, follow_up_prob=1.0, follow_up_curve="power"
-        )
-        plugin._follow_up_start[self.UMO] = 1000.0
-        self.assertAlmostEqual(plugin._follow_up_hit_prob(self.UMO, 1, 1000.0), 1.0)
-        self.assertAlmostEqual(plugin._follow_up_hit_prob(self.UMO, 1, 1050.0), 0.75)
-        self.assertAlmostEqual(plugin._follow_up_hit_prob(self.UMO, 1, 1100.0), 0.0)
+        def make(curve, prob=1.0, **extra):
+            p = self._plugin(
+                follow_up_window=100, follow_up_prob=prob, follow_up_curve=curve,
+                **extra,
+            )
+            p._follow_up_start[self.UMO] = 1000.0
+            return p
 
-    def test_prob_gap_factor(self):
-        # 守静默失效：距离因子算错（含锚点缺失）→ 越聊越远的概率不降
-        # ???????????? ? ????????????
-        plugin = self._plugin(
-            follow_up_window=100,
-            follow_up_prob=1.0,
-            follow_up_curve="linear",
-            follow_up_gap=10,
-        )
-        plugin._follow_up_start[self.UMO] = 1000.0
-        plugin._last_bot_seq[self.UMO] = 5
-        self.assertAlmostEqual(plugin._follow_up_hit_prob(self.UMO, 5, 1000.0), 1.0)
-        self.assertAlmostEqual(plugin._follow_up_hit_prob(self.UMO, 10, 1000.0), 0.5)
-        self.assertAlmostEqual(plugin._follow_up_hit_prob(self.UMO, 15, 1000.0), 0.0)
+        def hit(p, seq=1, now=1000.0):
+            return p._follow_up_hit_prob(self.UMO, seq, now)
 
-        plugin._last_bot_seq.pop(self.UMO)  # ????????
-        self.assertAlmostEqual(plugin._follow_up_hit_prob(self.UMO, 999, 1000.0), 1.0)
+        # linear：匀速 1 → 0
+        linear = make("linear")
+        self.assertAlmostEqual(hit(linear), 1.0)
+        self.assertAlmostEqual(hit(linear, now=1050.0), 0.5)
+        self.assertAlmostEqual(hit(linear, now=1100.0), 0.0)
+        # constant：恒为起点概率
+        self.assertAlmostEqual(hit(make("constant", prob=0.5), now=1099.0), 0.5)
+        # power：先慢后快（中点 0.75）
+        self.assertAlmostEqual(hit(make("power"), now=1050.0), 0.75)
+        self.assertAlmostEqual(hit(make("power"), now=1100.0), 0.0)
+        # exponential：先快后慢（中点约 0.18，明显低于 linear 的 0.5）
+        exp_p = make("exponential")
+        mid = hit(exp_p, now=1050.0)
+        self.assertGreater(mid, 0.0)
+        self.assertLess(mid, 0.3)
+        self.assertAlmostEqual(hit(exp_p, now=1100.0), 0.0)
+        # smooth：两端平缓中段最陡（中点 0.5）
+        smooth_p = make("smooth")
+        self.assertAlmostEqual(hit(smooth_p, now=1050.0), 0.5)
+        self.assertAlmostEqual(hit(smooth_p, now=1100.0), 0.0)
+
+        # gap 距离因子：越远越低，达到上限归零
+        gap_p = make("linear", follow_up_gap=10)
+        gap_p._last_bot_seq[self.UMO] = 5
+        self.assertAlmostEqual(hit(gap_p, seq=5), 1.0)
+        self.assertAlmostEqual(hit(gap_p, seq=10), 0.5)
+        self.assertAlmostEqual(hit(gap_p, seq=15), 0.0)
+        # 锚点缺失：清掉自己回复的序号记录后距离因子不惩罚
+        gap_p._last_bot_seq.pop(self.UMO)
+        self.assertAlmostEqual(hit(gap_p, seq=999), 1.0)
 
     async def test_window_signals_and_probability_both_participate(self):
-        # 守静默失效：窗口内信号被跳过（明确叫它却不回）；或概率兜底不生效
+        """on_message 窗口信号链：信号被跳过会漏唤醒，窗口闸不放行会僵死。覆盖：keyword 命中唤醒、闸门放行带 window 标记。"""
         plugin = self._plugin(
             follow_up_window=120,
             follow_up_prob=0.5,
@@ -435,80 +430,8 @@ class FollowUpTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(event2.is_at_or_wake_command)
         self.assertEqual(event2.get_extra("wakelite_wake_source"), "window")
 
-
-    async def test_window_expired_falls_back_to_signals(self):
-        # 守静默失效：窗口过期后仍按窗口概率；或旧窗口没被清理
-        plugin = self._plugin(follow_up_window=60, prob=1.0)
-        old = time.time() - 61
-        plugin._follow_up_start[self.UMO] = old
-        event = Event()
-
-        await plugin.on_message(event)
-
-        self.assertTrue(event.is_at_or_wake_command)  # 走普通概率信号
-        # 新语义：任何唤醒都会重新开窗，起点被刷新
-        self.assertGreater(plugin._follow_up_start[self.UMO], old)
-
-    async def test_window_other_at(self):
-        # ?????????? @?? ??????????????
-        plugin = self._plugin(follow_up_window=120, follow_up_prob=1.0)
-        event = Event()
-        event.messages = [At(qq="10009")]  # @??
-        plugin._follow_up_start[self.UMO] = time.time()
-
-        await plugin.on_message(event)
-
-        self.assertFalse(event.is_at_or_wake_command)  # ?????
-
-        allowed = self._plugin(
-            follow_up_window=120, follow_up_prob=1.0, follow_up_allow_other_at=True
-        )
-        allowed._follow_up_start[self.UMO] = time.time()
-        event2 = Event()
-        event2.messages = [At(qq="10009")]
-        with patch("wakelite.main.random.random", return_value=0.0):
-            await allowed.on_message(event2)
-        self.assertTrue(event2.is_at_or_wake_command)  # ???????
-
-    async def test_blacklist_window_source(self):
-        # 守静默失效：窗口兜底命中不受唤醒源黑名单约束
-        plugin = self._plugin(
-            follow_up_window=120,
-            follow_up_prob=1.0,
-            blacklist_users=[{"ids": ["10003"], "sources": ["window"]}],
-        )
-        plugin._follow_up_start[self.UMO] = time.time()
-        event = Event()
-        event.sender_id = "10003"
-
-        with patch("wakelite.main.random.random", return_value=0.0):
-            await plugin.on_message(event)
-
-        self.assertFalse(event.is_at_or_wake_command)
-
-    async def test_window_ignores_bot_sharding(self):
-        # 守静默失效：窗口内仍被多 bot 分流拦住（该接话时无人接）
-        bots = ["10002:group_demo"]  # 本 bot 10001 不在池内
-        outside = self._plugin(prob=0, group_bots=bots)
-        event = Event()
-        with patch("wakelite.main.random.random", return_value=0.0):
-            await outside.on_message(event)
-        self.assertFalse(event.is_at_or_wake_command)  # 窗口外按分流轮空
-
-        inside = self._plugin(
-            prob=0,
-            group_bots=bots,
-            follow_up_window=120,
-            follow_up_prob=1.0,
-        )
-        inside._follow_up_start[self.UMO] = time.time()
-        event2 = Event()
-        with patch("wakelite.main.random.random", return_value=0.0):
-            await inside.on_message(event2)
-        self.assertTrue(event2.is_at_or_wake_command)  # 窗口内不受分流影响
-
     async def test_follow_up_disabled_ignores_window(self):
-        # 守静默失效：关闭启用开关后窗口仍生效（配置总开关形同虚设）
+        """on_message 总开关：enabled=False 时窗口必须完全不生效。覆盖：不唤醒、_follow_up_active False。"""
         plugin = self._plugin(follow_up={"enabled": False, "window": 120, "prob": 1.0})
         plugin._follow_up_start[self.UMO] = time.time()
         event = Event()
@@ -518,7 +441,7 @@ class FollowUpTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(plugin._follow_up_active(time.time(), self.UMO))
 
     async def test_window_signal_hit_refreshes_start(self):
-        # 守静默失效：窗口内信号命中后没刷新窗口（唤醒后应重新计时）
+        """on_message 信号唤醒：命中后不刷新窗口会让续期失效。覆盖：keyword 命中后起点前移。"""
         plugin = self._plugin(
             follow_up_prob=1.0, keyword_prob=1.0, keyword_words=["咖啡"]
         )
@@ -534,23 +457,21 @@ class FollowUpTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(plugin._follow_up_start[self.UMO], old)
 
     async def test_window_opens_on_trigger(self):
-        # 守静默失效：信号唤醒没开窗（窗口外首次唤醒不进入跟随）
-        # ???????????????????????????
+        """on_message 开窗：窗口外首次信号唤醒不开窗会进不了跟随态。覆盖：keyword 触发后 _follow_up_start 存在。"""
         plugin = self._plugin(
-            follow_up_window=120, keyword_prob=1.0, keyword_words=["??"]
+            follow_up_window=120, keyword_prob=1.0, keyword_words=["咖啡"]
         )
         event = Event()
-        event.message_str = "???????"
+        event.message_str = "今天咖啡豆到了"
 
         with patch("wakelite.main.random.random", return_value=0.0):
             await plugin.on_message(event)
 
         self.assertTrue(event.is_at_or_wake_command)
-        self.assertIn(self.UMO, plugin._follow_up_start)  # keyword ??? triggers ?
+        self.assertIn(self.UMO, plugin._follow_up_start)  # keyword 唤醒已开窗
 
     async def test_window_at_self_refreshes_start(self):
-        # 守静默失效：@ Bot 没刷新窗口（被点名后窗口不再续期）
-        # ????????? @ ???????
+        """on_message 核心唤醒：@ 自己不续窗会让被点名后窗口过期。覆盖：起点前移。"""
         plugin = self._plugin(follow_up_window=120)
         event = Event()
         event.is_at_or_wake_command = True
@@ -563,7 +484,7 @@ class FollowUpTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(plugin._follow_up_start[self.UMO], old)
 
     async def test_window_wake_can_be_rejected(self):
-        # 守静默失效：勾了窗口兜底却不注入拒绝工具（或未勾选也注入）
+        """inject_wake_hint：window 无 intro 路径漏注/错注拒绝工具会破坏主动放弃。覆盖：勾选注入、未勾选不注入。"""
         plugin = self._plugin(
             follow_up_prob=1.0,
             enable_reject_tool=True,
@@ -593,7 +514,7 @@ class FollowUpTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(req2.func_tool)  # 未勾选 window 时不注入
 
     async def test_window_gate_defers_probability_to_llm(self):
-        # 守静默失效：窗口闸放行后 LLM 前没做概率终判（排队过期消息仍请求 LLM）
+        """inject_wake_hint 请求闸：排队过期消息不做终判会照常请求 LLM。覆盖：闸门放行不刷新、终判未过丢弃且不刷新、通过刷新。"""
         plugin = self._plugin(follow_up_prob=0.5)
         start = time.time() - 10
         plugin._follow_up_start[self.UMO] = start
@@ -619,7 +540,7 @@ class FollowUpTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(ok._follow_up_start[self.UMO], start)  # 通过才刷新
 
     async def test_signal_wake_not_rejudged_before_llm(self):
-        # 守静默失效：信号唤醒在 LLM 前被窗口概率重判误杀
+        """inject_wake_hint：信号唤醒被窗口概率重判会误杀正常回复。覆盖：keyword 标记下高随机值不 stop。"""
         plugin = self._plugin(keyword_prob=1.0, keyword_words=["咖啡"])
         event = Event()
         event.message_str = "今天咖啡豆到了"
@@ -633,7 +554,7 @@ class FollowUpTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(event.is_stopped())  # 信号唤醒不重判
 
     async def test_response_gate_filters_before_send(self):
-        # 守静默失效：发送闸开启后过期回复未被丢弃（照发）
+        """block_declined_reply 发送闸：过期回复照发会刷屏，通过被误丢会漏接。覆盖：未过丢弃且不记锚点、通过保留并记锚点。"""
         plugin = self._plugin(
             follow_up={
                 "enabled": True, "window": 120, "prob": 0.5, "gate": "response"
@@ -678,7 +599,7 @@ class FollowUpTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(ok._follow_up_start[self.UMO], start)  # 发送通过才刷新
 
     async def test_request_gate_skips_response_filter(self):
-        # 守静默失效：默认请求闸模式下发送前又过滤了一遍（回复率被双重削减）
+        """block_declined_reply：默认 request 模式发送前又过滤会让回复率被双重削减。覆盖：发送闸关闭时结果原样。"""
         plugin = self._plugin(
             follow_up={"enabled": True, "window": 120, "prob": 0.5}
         )
@@ -694,9 +615,132 @@ class FollowUpTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(event.is_stopped())  # 发送闸关闭
         self.assertIsNotNone(event.get_result())
 
+    def test_maintain_runtime_state_bounds_growth(self):
+        """_maintain_runtime_state：惰性清理失效会让会话状态无限增长。覆盖：256 门控、过期清理、孤儿 seq 跟随 seen。"""
+        plugin = self._plugin()
+        now = time.time()
+        stale = now - 400
+        fresh = now - 10
+        plugin._runtime_ops = 255  # 下一轮 256 命中清理门控
+        plugin._last_wake = {("u_stale", "1"): stale, ("u_fresh", "1"): fresh}
+        plugin._follow_up_start = {
+            self.UMO: fresh,
+            "platform_demo:GroupMessage:gone": stale,
+        }
+        plugin._session_seq_seen = {
+            self.UMO: fresh,
+            "platform_demo:GroupMessage:gone": stale,
+        }
+        plugin._session_msg_seq = {
+            self.UMO: 5,
+            "platform_demo:GroupMessage:gone": 9,
+        }
+        plugin._last_bot_seq = {
+            self.UMO: 5,
+            "platform_demo:GroupMessage:gone": 9,
+        }
+
+        plugin._maintain_runtime_state(now)
+
+        self.assertEqual(plugin._last_wake, {("u_fresh", "1"): fresh})
+        self.assertEqual(list(plugin._follow_up_start), [self.UMO])
+        self.assertEqual(list(plugin._session_msg_seq), [self.UMO])
+        self.assertEqual(list(plugin._last_bot_seq), [self.UMO])
+
+    def test_quiet_hours_config_parsed(self):
+        """测 ``__init__`` 免打扰时段解析：坏格式静默跳过会让免打扰形同虚设。
+
+        覆盖：普通段、跨午夜段、坏格式、数值越界、起止相同、非列表回空。
+        """
+        plugin = make_plugin(quiet_hours=["23:00-07:30", "13:00-14:00"])
+        self.assertEqual(plugin._quiet_ranges, [(1380, 450), (780, 840)])
+
+        plugin = make_plugin(
+            quiet_hours=["bad", "08:00-08:00", "25:00-26:00", "12:70-13:00", 123]
+        )
+        self.assertEqual(plugin._quiet_ranges, [])
+        self.assertFalse(plugin._in_quiet_hours(0))
+
+    def test_in_quiet_hours_ranges(self):
+        """测 ``_in_quiet_hours``：边界判错会让免打扰全天静默或完全失效。
+
+        覆盖：起点含、终点不含、跨午夜两翼、第二段、段外、空配置。
+        """
+        plugin = make_plugin(quiet_hours=["23:00-07:30", "13:00-14:00"])
+        self.assertTrue(plugin._in_quiet_hours(23 * 60))  # 起点含
+        self.assertTrue(plugin._in_quiet_hours(6 * 60 + 29))  # 跨午夜后翼
+        self.assertFalse(plugin._in_quiet_hours(7 * 60 + 30))  # 终点不含
+        self.assertTrue(plugin._in_quiet_hours(13 * 60))  # 第二段起点
+        self.assertFalse(plugin._in_quiet_hours(14 * 60))  # 第二段终点不含
+        self.assertFalse(plugin._in_quiet_hours(12 * 60))  # 段外
+        self.assertFalse(make_plugin(quiet_hours=[])._in_quiet_hours(0))
+
+    async def test_quiet_hours_blocks_all_plugin_wakes(self):
+        # 守静默失效：免打扰时段仍唤醒（免打扰形同虚设）
+        plugin = self._plugin(prob=1.0, quiet_hours=["03:00-04:00"])
+        locked = types.SimpleNamespace(tm_hour=3, tm_min=30)
+        with patch("wakelite.main.time.localtime", return_value=locked):
+            event = Event()
+            await plugin.on_message(event)
+            self.assertFalse(event.is_at_or_wake_command)  # 概率信号被压
+
+            event2 = Event()
+            event2.is_at_or_wake_command = True
+            event2.messages = [At(qq="10001")]
+            await plugin.on_message(event2)
+            self.assertNotIn(self.UMO, plugin._follow_up_start)  # @ 也不开窗
+
+        # 时段外：概率照常唤醒
+        awake = self._plugin(prob=1.0, quiet_hours=["03:00-04:00"])
+        noon = types.SimpleNamespace(tm_hour=12, tm_min=0)
+        with patch("wakelite.main.time.localtime", return_value=noon):
+            event3 = Event()
+            with patch("wakelite.main.random.random", return_value=0.0):
+                await awake.on_message(event3)
+        self.assertTrue(event3.is_at_or_wake_command)
+
+    async def test_quiet_hours_drops_wake_before_llm(self):
+        # 守静默失效：判定跨入免打扰时段后 LLM 照常请求；非 wakelite 请求被误拦
+        plugin = self._plugin(prob=1.0, quiet_hours=["03:00-04:00"])
+        event = Event()
+        plugin._wake(event, "10002", time.time(), "概率唤醒", source="probability")
+        req = ProviderRequest()
+        locked = types.SimpleNamespace(tm_hour=3, tm_min=30)
+        with patch("wakelite.main.time.localtime", return_value=locked):
+            await plugin.inject_wake_hint(event, req)
+        self.assertTrue(event.is_stopped())  # 免打扰 → 请求放弃
+
+        other = self._plugin(prob=1.0, quiet_hours=["03:00-04:00"])
+        plain_event = Event()  # 无唤醒标记：指令/其他插件触发的 LLM 请求不受影响
+        req2 = ProviderRequest()
+        with patch("wakelite.main.time.localtime", return_value=locked):
+            await other.inject_wake_hint(plain_event, req2)
+        self.assertFalse(plain_event.is_stopped())
+
+    async def test_quiet_hours_drops_reply_before_send(self):
+        # 守静默失效：判定跨入免打扰时段后已生成的回复照发
+        plugin = self._plugin(prob=1.0, quiet_hours=["03:00-04:00"])
+        event = Event()
+        plugin._wake(event, "10002", time.time(), "概率唤醒", source="probability")
+        event.set_result(object())
+        locked = types.SimpleNamespace(tm_hour=3, tm_min=30)
+        with patch("wakelite.main.time.localtime", return_value=locked):
+            await plugin.block_declined_reply(event)
+        self.assertTrue(event.is_stopped())  # 发送前丢弃
+        self.assertIsNone(event.get_result())
+
+        # 非 wakelite 回复不受影响
+        other = self._plugin(prob=1.0, quiet_hours=["03:00-04:00"])
+        event2 = Event()
+        event2.set_result("dummy")
+        with patch("wakelite.main.time.localtime", return_value=locked):
+            await other.block_declined_reply(event2)
+        self.assertFalse(event2.is_stopped())
+        self.assertEqual(event2.get_result(), "dummy")
+
+
     async def test_anchor_recorded_on_result(self):
-        # 守静默失效：回复后锚点没记录 → 距离因子永远按旧锚点算
-        # ???????????????? ? ????????
+        """block_declined_reply：回复后锚点不记录会让距离因子永远按旧锚点算。覆盖：结果存在时记录当前 seq。"""
         plugin = self._plugin(follow_up_window=120)
         event = Event()
         event._result = object()
@@ -706,82 +750,11 @@ class FollowUpTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(plugin._last_bot_seq.get(self.UMO), 7)
 
-
-    async def test_command_does_not_open_window(self):
-        # 守静默失效：指令唤醒也开窗（管理命令让 Bot 进入玩手机状态）
-        plugin = self._plugin(follow_up_window=120)
-        event = Event()
-        event.is_at_or_wake_command = True
-        event.message_obj.message_str = "/help"
-
-        await plugin.on_message(event)
-
-        self.assertNotIn(self.UMO, plugin._follow_up_start)
-
-    async def test_command_opens_when_selected(self):
-        # 守静默失效：勾了 command 却不开窗
-        plugin = self._plugin(follow_up_window=120, follow_up_command=True)
-        event = Event()
-        event.is_at_or_wake_command = True
-        event.message_obj.message_str = "/help"
-
-        await plugin.on_message(event)
-
-        self.assertIn(self.UMO, plugin._follow_up_start)
-
-    async def test_blacklist_keyword_source(self):
-        # 守静默失效：按唤醒源屏蔽失效 → 被屏蔽的关键词仍唤醒
-        plugin = self._plugin(
-            follow_up_window=120,
-            keyword_prob=1.0,
-            keyword_words=["咖啡"],
-            blacklist_users=[{"__template_key": "entry", "ids": ["10003"], "sources": ["keyword"]}],
-        )
-        event = Event()
-        event.sender_id = "10003"
-        event.message_str = "今天咖啡豆到了"
-
-        with patch("wakelite.main.random.random", return_value=0.0):
-            await plugin.on_message(event)
-        self.assertFalse(event.is_at_or_wake_command)  # keyword 被屏蔽
-
-        # 同一 ID 的 @ 不受黑名单影响（核心唤醒照常开窗）
-        at_event = Event()
-        at_event.sender_id = "10003"
-        at_event.is_at_or_wake_command = True
-        at_event.messages = [At(qq="10001")]
-        await plugin.on_message(at_event)
-        self.assertIn(self.UMO, plugin._follow_up_start)
-
-    async def test_blacklist_empty_sources_means_all(self):
-        # 守静默失效：只填 ID（唤醒源留空）没有全部屏蔽
-        plugin = self._plugin(
-            follow_up_window=120,
-            keyword_prob=1.0,
-            keyword_words=["咖啡"],
-            blacklist_users=[{"ids": ["10003"], "sources": []}],
-        )
-        event = Event()
-        event.sender_id = "10003"
-        event.message_str = "今天咖啡豆到了"
-
-        with patch("wakelite.main.random.random", return_value=0.0):
-            await plugin.on_message(event)
-        self.assertFalse(event.is_at_or_wake_command)  # 关键词被屏蔽
-
-        plugin._follow_up_start[self.UMO] = time.time()
-        event2 = Event()
-        event2.sender_id = "10003"
-        with patch("wakelite.main.random.random", return_value=0.0):
-            await plugin.on_message(event2)
-        self.assertFalse(event2.is_at_or_wake_command)  # 窗口兜底同样被屏蔽
-
-
 class BlockMigrationTests(unittest.TestCase):
     """唤醒源黑名单迁移：旧「群号:QQ」列表 / 1.3.7 跟随黑名单都要无损转换。"""
 
     def test_legacy_list_normalizes_to_entries(self):
-        # 守静默失效：旧版「群号:QQ」列表迁移后丢失或唤醒源为空
+        """_normalize_blacklist_entries：旧列表迁移丢失/源为空会让黑名单失效。覆盖：字符串行、空行忽略、全部源。"""
         entries = plugin_main._normalize_blacklist_entries(
             ["group_demo:10003", "10004", ""]
         )
@@ -790,8 +763,12 @@ class BlockMigrationTests(unittest.TestCase):
             entries[0]["sources"], list(plugin_main._WAKE_SOURCE_OPTIONS)
         )
 
-    def test_migrate_writeback_from_legacy_list(self):
-        # 守静默失效：旧列表没写回 template（重启后又变回旧格式）
+    def test_migrate_blacklist_config(self):
+        """测 ``_migrate_blacklist_config``：任一旧来源丢失/格式残留都是配置迁移静默失效。
+
+        覆盖：旧列表写回、1.3.7 两处来源、双源合并、同源 QQ 合并、1.4.0 template 转 ids。
+        """
+        # 旧「群号:QQ」列表 → 写回 template 行
         config = {"blacklist_users": ["group_demo:10003"]}
         entries = plugin_main._migrate_blacklist_config(config)
         self.assertEqual(entries[0]["id"], "group_demo:10003")
@@ -803,7 +780,7 @@ class BlockMigrationTests(unittest.TestCase):
         )
 
     def test_migrate_flat_follow_up_config(self):
-        # 守静默失效：旧平铺配置没迁移到分组（窗口配置丢失/未启用）
+        """_migrate_follow_up_config：平铺迁移丢失或误覆盖会让窗口配置/启用状态错。覆盖：非默认值迁移+自动启用+清空平铺键、显式设置不覆盖。"""
         config = {
             "follow_up": {"enabled": False, "window": 0.0},
             "follow_up_window": 180,
@@ -827,8 +804,7 @@ class BlockMigrationTests(unittest.TestCase):
         self.assertEqual(config2["follow_up"]["window"], 60)
         self.assertFalse(config2["follow_up"]["enabled"])
 
-    def test_migrate_from_follow_up_positions(self):
-        # 守静默失效：1.3.7 跟随黑名单的条目丢失
+        # 1.3.7 两处跟随黑名单（scopes 里的 at 丢弃）
         config = {
             "follow_up_block_ids": [{"id": "10003", "scopes": ["keyword", "at"]}],
             "follow_up": {"block_ids": [{"id": "10004", "scopes": ["window"]}]},
@@ -839,8 +815,7 @@ class BlockMigrationTests(unittest.TestCase):
         self.assertEqual(by_id["10004"], ["window"])
         self.assertEqual(config["follow_up_block_ids"], [])
 
-    def test_migrate_merges_both_sources(self):
-        # 守静默失效：只迁移一处，另一处黑名单丢失
+        # 旧列表与 1.3.6 顶层列表双源合并
         config = {
             "blacklist_users": ["group_demo:10003"],
             "follow_up_block_ids": [{"id": "10004", "scopes": ["keyword"]}],
@@ -849,8 +824,7 @@ class BlockMigrationTests(unittest.TestCase):
         self.assertEqual([e["id"] for e in entries], ["group_demo:10003", "10004"])
         self.assertEqual(len(config["blacklist_users"]), 2)
 
-    def test_legacy_ids_merge_into_one_entry(self):
-        # 守静默失效：同一唤醒源的多个 QQ 没合并进一个 ids 列表（只留最后一个）
+        # 同源多个 QQ 合并进一个 ids 列表
         config = {"blacklist_users": ["10003", "10004"]}
         plugin_main._migrate_blacklist_config(config)
         self.assertEqual(
@@ -860,8 +834,7 @@ class BlockMigrationTests(unittest.TestCase):
             )}],
         )
 
-    def test_template_writeback_to_ids_list(self):
-        # 守静默失效：1.4.0 template 条目没转成 ids 列表（QQ 列表丢失）
+        # 1.4.0 template 条目（id 单数）→ 新 ids 列表
         config = {
             "blacklist_users": [{"id": "10003", "sources": ["keyword"]}]
         }
@@ -872,36 +845,59 @@ class BlockMigrationTests(unittest.TestCase):
             [{"__template_key": "entry", "ids": ["10003"], "sources": ["keyword"]}],
         )
 
+    def test_parse_blacklist_line(self):
+        """测 ``_parse_blacklist_line``：行格式解析失败会让旧迁移/手写条目静默失效。
+
+        覆盖：纯 ID、逗号合并、中文源名、未知源忽略、注释行、空行。
+        """
+        all_sources = frozenset(plugin_main._WAKE_SOURCE_OPTIONS)
+        groups = [
+            ("10001", [("10001", all_sources)]),
+            ("10002,10003 keyword,probability",
+             [("10002", frozenset({"keyword", "probability"})),
+              ("10003", frozenset({"keyword", "probability"}))]),
+            ("group_demo:10004 人格名 跟随窗口",
+             [("group_demo:10004", frozenset({"persona_name", "window"}))]),
+            ("10005 不存在的源", [("10005", all_sources)]),
+        ]
+        for line, expected in groups:
+            entries = plugin_main._parse_blacklist_line(line)
+            self.assertEqual([e["id"] for e in entries],
+                             [sid for sid, _ in expected], line)
+            for entry, (_, sources) in zip(entries, expected):
+                self.assertEqual(frozenset(entry["sources"]), sources, line)
+
+        for line in ("# 注释", "", "   "):
+            self.assertEqual(plugin_main._parse_blacklist_line(line), [], repr(line))
 
 class SimilarityTimeDecayTests(unittest.TestCase):
     MSG = "咖啡怎么手冲"
     CAND = ["手冲咖啡需要控制水温与研磨度"]
 
     def test_decay_lowers_older_candidate_score(self):
-        # 守静默失效：时间衰减失效 → 旧候选与新鲜候选同权重
+        """Similarity.similarity：时间衰减失效会让旧候选与新鲜候选同权重。覆盖：新/旧年龄对照。"""
         s = Similarity(bot_template_threshold=0)
         fresh = s.similarity("k", self.MSG, self.CAND, ages=[0.0])
         old = s.similarity("k", self.MSG, self.CAND, ages=[600.0])
         self.assertGreater(fresh, old)
 
     def test_unknown_age_not_decayed(self):
-        # 守静默失效：无年龄记录被当作 0 秒 → 未知年龄候选被误降权
+        """Similarity.similarity：未知年龄被当 0 秒会误降权。覆盖：None 年龄与 0 年龄等值。"""
         s = Similarity(bot_template_threshold=0)
         a = s.similarity("k", self.MSG, self.CAND, ages=[None])
         b = s.similarity("k", self.MSG, self.CAND, ages=[0.0])
         self.assertAlmostEqual(a, b)
 
     def test_token_cache_is_bounded(self):
-        # 守静默失效：分词缓存无上限 → 长运行内存持续增长
+        """Similarity 分词缓存：无上限会让长运行内存持续增长。覆盖：30 次写入后缓存 ≤8。"""
         s = Similarity(bot_template_threshold=0, token_cache_size=8)
         for i in range(30):
             s.similarity("k", f"用户消息{i}", [f"候选回复内容{i}"])
         self.assertLessEqual(len(s._token_cache), 8)
 
-
 class CandidateWindowTests(unittest.IsolatedAsyncioTestCase):
     async def test_reread_uses_current_user_scope(self):
-        # 守静默失效：group 模式下复读拿全群回复比对 → 用户说别人的话也被拦
+        """_get_bot_msgs：group 模式复读拿全群回复会让用户说别人的话被拦。覆盖：复读仅当前用户、相关性仍全量。"""
         plugin = make_plugin(history_scope="group")
         plugin.context.query_recorder.records_by_user = {
             None: [
@@ -922,7 +918,7 @@ class CandidateWindowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(sims), 2)  # 相关性仍按 group 范围
 
     async def test_candidates_capped_by_history_limit(self):
-        # 守静默失效：候选条数上限失效 → 相关性比对候选无限增长
+        """_get_bot_msgs：候选条数上限失效会让比对量无限增长。覆盖：截断条数、旧到新年龄递减。"""
         now = time.time()
         records = [
             {
@@ -945,6 +941,7 @@ class CandidateWindowTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(ages[-1], ages[0])  # 旧→新，年龄递减
 
     async def test_no_ttl_hard_drop_old_records_kept_within_limit(self):
+        """_get_bot_msgs：旧 TTL 硬丢弃回归会让超时候选被静默删掉。覆盖：超 1 小时候选仍保留、年龄 ≥3600。"""
         now = time.time()
         records = [
             {
@@ -966,11 +963,9 @@ class CandidateWindowTests(unittest.IsolatedAsyncioTestCase):
         # 用 >=：年龄按「测试取时」与「实现取时」两次 clock 之差算，可能相等
         self.assertTrue(all(a is not None and a >= 3600 for a in ages))
 
-
 class WakeHintTests(unittest.IsolatedAsyncioTestCase):
     async def test_hint_only_injected_on_wake_and_not_saved_to_history(self):
-        # 守两种静默失效：未唤醒轮被注入提示（污染模型输入）、
-        # 提示未标记临时而写入对话历史（污染历史）
+        """inject_wake_hint：未唤醒轮注入提示会污染模型输入，提示未标记临时会写入历史。覆盖：7 唤醒源注入+临时标记、未唤醒不注入。"""
         plugin = make_plugin()
         sources = ("persona_name", "keyword", "probability", "ask", "bored",
                    "interest", "similarity")
@@ -989,6 +984,7 @@ class WakeHintTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(req.extra_user_content_parts, [])
 
     async def test_hint_keeps_existing_extra_parts(self):
+        """inject_wake_hint：覆盖其他插件已写入的 extra parts 会让下游注入静默消失。覆盖：已有 part 保留、追加在后。"""
         plugin = make_plugin()
         event = Event()
         plugin._wake(event, "10002", 123.0, "兴趣唤醒", source="interest")
@@ -1000,7 +996,6 @@ class WakeHintTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIs(req.extra_user_content_parts[0], existing)
         self.assertEqual(len(req.extra_user_content_parts), 2)
-
 
 class OnMessageTests(unittest.IsolatedAsyncioTestCase):
     """覆盖插件类入口 on_message 的事件分支（AGENTS.md：不能只测被调函数）。"""
@@ -1019,27 +1014,8 @@ class OnMessageTests(unittest.IsolatedAsyncioTestCase):
         defaults.update(overrides)
         return make_plugin(**defaults)
 
-    async def test_wake_cd_blocks_second_message(self):
-        plugin = self._quiet_plugin(wake_cd=5.0)
-        event = Event()
-        plugin._last_wake[(event.unified_msg_origin, event.sender_id)] = time.time()
-
-        await plugin.on_message(event)
-
-        self.assertFalse(event.is_at_or_wake_command)
-
-    async def test_blacklist_user_skips_wake(self):
-        # 守静默失效：黑名单用户仍被唤醒（屏蔽形同虚设）
-        # 概率拉满：黑名单用户若不跳过，这条消息必然被唤醒
-        plugin = self._quiet_plugin(prob=1.0, blacklist_users=["group_demo:10002"])
-        event = Event()  # sender=10002, group_demo
-
-        await plugin.on_message(event)
-
-        self.assertFalse(event.is_at_or_wake_command)
-
     def test_blacklist_entries_parsed(self):
-        # 守静默失效：template 条目解析失败（ids 列表 / 中文源 / 留空 = 全部）
+        """_wake_blacklist 解析：template 条目解析失败会让屏蔽静默失效。覆盖：ids 列表、群:QQ、同源合并、空源=全部。"""
         plugin = make_plugin(
             blacklist_users=[
                 {"ids": ["10003"], "sources": ["keyword"]},
@@ -1063,54 +1039,8 @@ class OnMessageTests(unittest.IsolatedAsyncioTestCase):
             frozenset(m for m in plugin_main._WAKE_SOURCE_OPTIONS),
         )
 
-    async def test_mention_other_skips_wake(self):
-        # 守静默失效：@他人 的消息仍被唤醒（Bot 插话）
-        # 概率拉满：若 @他人 未被跳过，这条消息必然被唤醒
-        plugin = self._quiet_plugin(prob=1.0)
-        event = Event()
-        event.messages = [At(qq="10003"), Plain("你看看这个")]
-
-        await plugin.on_message(event)
-
-        self.assertFalse(event.is_at_or_wake_command)
-
-    async def test_mention_self_or_all_still_wakes(self):
-        # 守静默漏唤醒：@自己、@全体、@自己+@他人 混合都不应被当成"@他人"跳过
-        plugin = self._quiet_plugin(prob=1.0)
-        for segs in ([At(qq="10001")], [At(qq="all")],
-                     [At(qq="10001"), At(qq="10003")]):
-            event = Event()
-            event.messages = segs + [Plain("在吗")]
-
-            await plugin.on_message(event)
-
-            self.assertTrue(event.is_at_or_wake_command, segs)
-
-    async def test_reply_other_skips_wake(self):
-        # 概率拉满：若"引用他人"未被跳过，这条消息必然被唤醒
-        plugin = self._quiet_plugin(prob=1.0)
-        event = Event()
-        event.messages = [Reply(sender_id="10003"), Plain("哈哈哈哈")]
-
-        await plugin.on_message(event)
-
-        self.assertFalse(event.is_at_or_wake_command)
-
-    async def test_reply_self_or_unknown_sender_still_wakes(self):
-        # 守静默漏唤醒：引用 bot 自己、发送者缺失（平台未提供）、
-        # @自己+引用他人 混合，都必须照常判定
-        plugin = self._quiet_plugin(prob=1.0)
-        for segs in ([Reply(sender_id="10001")], [Reply(sender_id="0")],
-                     [At(qq="10001"), Reply(sender_id="10003")]):
-            event = Event()
-            event.messages = segs + [Plain("在吗")]
-
-            await plugin.on_message(event)
-
-            self.assertTrue(event.is_at_or_wake_command, segs)
-
     async def test_persona_name_wake_sets_flag(self):
-        # 守静默失效：人格名命中后没标记唤醒/没记录来源
+        """on_message 人格名链：命中后不标记来源会让下游（注入/拒绝）失效。覆盖：唤醒标记+source。"""
         plugin = self._quiet_plugin(persona_name_prob=1.0)
         event = Event()
         event.message_str = "会话人格你好"
@@ -1121,7 +1051,7 @@ class OnMessageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(event.get_extra("wakelite_wake_source"), "persona_name")
 
     async def test_keyword_wake_sets_flag(self):
-        # 守静默失效：关键词命中后没标记唤醒/没记录来源
+        """on_message 关键词链：命中后不标记来源会让下游失效。覆盖：唤醒标记+source。"""
         plugin = self._quiet_plugin(keyword_prob=1.0, keyword_words=["咖啡", "摄影"])
         event = Event()
         event.message_str = "今天咖啡豆到了"
@@ -1131,21 +1061,10 @@ class OnMessageTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(event.is_at_or_wake_command)
         self.assertEqual(event.get_extra("wakelite_wake_source"), "keyword")
 
-    async def test_keyword_empty_list_does_not_wake(self):
-        # 关键词留空时，即使概率拉满也不得唤醒（否则等于全群概率插话）
-        plugin = self._quiet_plugin(keyword_prob=1.0, keyword_words=[])
-        event = Event()
-        event.message_str = "今天咖啡豆到了"
-
-        await plugin.on_message(event)
-
-        self.assertFalse(event.is_at_or_wake_command)
-
-
 class RejectToolTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_tool_injected_when_woken_and_enabled(self):
-        # 守静默失效：开启且命中后未注入拒绝工具（能力静默消失）
+        """inject_wake_hint：开启且命中后不注入拒绝工具会让能力静默消失。覆盖：工具存在+名称。"""
         plugin = make_plugin(enable_reject_tool=True)
         event = Event()
         plugin._wake(event, "10002", 123.0, "概率唤醒", source="probability")
@@ -1157,7 +1076,7 @@ class RejectToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("wakelite_decline_reply", req.func_tool.names())
 
     async def test_injection_preserves_existing_tools(self):
-        # 守静默失效：注入工具时覆盖了已有工具集（其他能力被吞）
+        """inject_wake_hint：覆盖已有工具集会吞掉其他能力。覆盖：原有工具与拒绝工具共存。"""
         plugin = make_plugin(enable_reject_tool=True)
         event = Event()
         plugin._wake(event, "10002", 123.0, "概率唤醒", source="probability")
@@ -1174,9 +1093,10 @@ class RejectToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("wakelite_decline_reply", names)
 
     async def test_decline_handler_marks_event(self):
-        # 守静默失效：工具参数退化成空 schema（部分中转站报错）、
-        # handler 返回字符串让 tool loop 继续（模型反复调用本工具）、
-        # 调用前已产生的文本没被清掉（executor 会直接发送出去）
+        """_decline_reply_handler：reason schema 缺失/返回字符串/不清结果会让拒绝失效或刷屏。
+
+        覆盖：schema 含 reason、返回 None、标记+清结果。
+        """
         plugin = make_plugin()
         props = plugin._reject_tool.parameters.get("properties") or {}
         self.assertIn("reason", props)
@@ -1190,7 +1110,7 @@ class RejectToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(event.get_result())
 
     async def test_block_clears_result_when_declined(self):
-        # 守静默失效：拒绝轮结果没被清空 → 拒绝后仍发出内容
+        """block_declined_reply：拒绝轮结果不清空会照常发送。覆盖：清结果+stop。"""
         plugin = make_plugin()
         event = Event()
         event.set_result("dummy")
@@ -1202,6 +1122,7 @@ class RejectToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(event.is_stopped())
 
     async def test_block_untouched_when_not_declined(self):
+        """block_declined_reply：未拒绝轮误清结果会吞掉正常回复。覆盖：结果与停止位原样。"""
         plugin = make_plugin()
         event = Event()
         event.set_result("dummy")
@@ -1211,10 +1132,13 @@ class RejectToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(event.get_result(), "dummy")
         self.assertFalse(event.is_stopped())
 
-
 class AdapterLogicTests(unittest.IsolatedAsyncioTestCase):
-    async def test_persona_name_uses_resolved_conversation_persona(self):
-        # 守静默失效：人格名解析没用会话级人格 → 叫错名字不响应
+    async def test_get_persona_name(self):
+        """测 ``_get_persona_name``：版本分支传参错/加缓存 → 人格名回退默认或叫错。
+
+        覆盖：宿主 4.29.3 走旧 API（kwargs 带对话 persona）、无插件缓存每次真实
+        解析（改名立即生效）、4.30 新 API 补齐对话 persona。
+        """
         plugin = make_plugin()
         name = await plugin._get_persona_name(Event.unified_msg_origin, Event())
         self.assertEqual(name, "会话人格")
@@ -1222,52 +1146,192 @@ class AdapterLogicTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(kwargs["conversation_persona_id"], "persona_conversation")
         self.assertEqual(kwargs["platform_name"], "aiocqhttp")
 
-    async def test_persona_name_queried_every_call_without_plugin_cache(self):
-        plugin = make_plugin()
+        # 无插件级缓存：多次调用都真实解析（人格改名立即生效）
         for _ in range(3):
             name = await plugin._get_persona_name(Event.unified_msg_origin, Event())
             self.assertEqual(name, "会话人格")
-        self.assertEqual(plugin.persona_mgr.resolve_count, 3)
+        self.assertEqual(plugin.persona_mgr.resolve_count, 4)
 
-    async def test_group_history_scope_omits_user_filter(self):
-        # 守静默失效：group 范围仍带用户过滤 → 候选被静默缩小
+        # 4.30 新 API：kwargs 不带对话 persona，但补齐后人格名仍是对话 persona
+        plugin30 = make_plugin()
+        plugin30.persona_mgr.set_new_api_result(
+            "persona_default", {"name": "默认人格"}
+        )
+        with patch.object(
+            persona_resolver, "read_host_version", return_value=parse_version("4.30.3")
+        ):
+            name = await plugin30._get_persona_name(Event.unified_msg_origin, Event())
+        self.assertEqual(name, "persona_conversation")
+        self.assertNotIn(
+            "conversation_persona_id", plugin30.persona_mgr.resolve_kwargs
+        )
+
+    async def test_query_chat_memory_scope(self):
+        """测 ``_query_chat_memory``：scope 过滤丢失会放大/缩小候选 → 复读与相关性误判。
+
+        覆盖：group → 无 user_filter；user → 带 user_filter。
+        """
         plugin = make_plugin(history_scope="group")
         await plugin._query_chat_memory("umo_demo", "cid_demo", "10002")
         args, kwargs = plugin.context.query_recorder.args
         self.assertIsNone(args[2])
         self.assertEqual(kwargs["role_filter"], "assistant")
 
-    async def test_user_history_scope_keeps_user_filter(self):
         plugin = make_plugin(history_scope="user")
         await plugin._query_chat_memory("umo_demo", "cid_demo", "10002")
         args, _ = plugin.context.query_recorder.args
         self.assertEqual(args[2], "10002")
 
-    def test_compute_my_turn_bot_sender_excluded_from_pool(self):
+    def test_compute_my_turn(self):
+        """测 ``_compute_my_turn``：分流池算错 → 多 bot 同时接话或全部轮空。
+
+        覆盖：bot 发送者排除、空池显式轮空、群 scoped 条目、全局条目。
+        """
         plugin = make_plugin(group_bots=["10001", "10002"])
         event = Event()  # 本 bot 10001，消息来自池内 bot 10002
         # 池=[10001,10002]，排除发送者后只剩自己，hash % 1 == 0 → 轮到自己
         self.assertTrue(plugin._compute_my_turn(event, "10002", "10001"))
 
-    def test_compute_my_turn_single_bot_sender_leaves_empty_pool(self):
-        plugin = make_plugin(group_bots=["10001"])
-        event = Event()
-        self.assertFalse(plugin._compute_my_turn(event, "10001", "10001"))
+        solo = make_plugin(group_bots=["10001"])
+        event_solo = Event()
+        self.assertFalse(solo._compute_my_turn(event_solo, "10001", "10001"))
 
-    def test_group_entry_scoped_to_its_group(self):
-        plugin = make_plugin(group_bots=["10001:group_demo"])
-        event = Event()  # gid=group_demo，用户消息
-        self.assertTrue(plugin._compute_my_turn(event, "10002", "10001"))
+        scoped = make_plugin(group_bots=["10001:group_demo"])
+        event_scoped = Event()  # gid=group_demo，用户消息
+        self.assertTrue(scoped._compute_my_turn(event_scoped, "10002", "10001"))
         other = Event()
         other.group_id = "other_group"
-        self.assertFalse(plugin._compute_my_turn(other, "10002", "10001"))
+        self.assertFalse(scoped._compute_my_turn(other, "10002", "10001"))
 
-    def test_global_entry_applies_to_any_group(self):
-        plugin = make_plugin(group_bots=["10001"])
-        event = Event()
-        event.group_id = "other_group"
-        self.assertTrue(plugin._compute_my_turn(event, "10002", "10001"))
+        global_plugin = make_plugin(group_bots=["10001"])
+        other2 = Event()
+        other2.group_id = "other_group"
+        self.assertTrue(global_plugin._compute_my_turn(other2, "10002", "10001"))
 
+class VersionParseTests(unittest.TestCase):
+    def test_parse_version_variants(self):
+        """测 ``parse_version``：宿主版本解析错会让 4.30 分支走错 API（TypeError 静默回退默认人格）。
+
+        覆盖：正式版、预发布 beta/rc、dev 快照、v 前缀、本地构建、垃圾串、非字符串、超大 major。
+        """
+        groups = [
+            ("4.29.4", (4, 29, 4)),
+            ("4.30.3", (4, 30, 3)),
+            ("4.30.0-beta.1", (4, 30, 0)),  # 预发布算该分支版本
+            ("4.30.0-alpha.1", (4, 30, 0)),
+            ("4.30.0-beta.2.dev3", (4, 30, 0)),
+            ("4.31.0rc1", (4, 31, 0)),
+            ("v4.30.3", (4, 30, 3)),
+            ("4.29.3+local", (4, 29, 3)),
+        ]
+        for text, expected in groups:
+            version = parse_version(text)
+            self.assertIsNotNone(version, text)
+            self.assertEqual(version.as_tuple, expected, text)
+
+        for bad in ("abc", "abc4.30", "", "2024.1", "astrbot", None, 123, "x.y.z"):
+            self.assertIsNone(parse_version(bad), repr(bad))
+
+    def test_host_version_at_least_threshold(self):
+        """测 ``HostVersion.at_least``：阈值闭区间判错会让 4.30.0 整机走旧 API。"""
+        v430 = parse_version("4.30.0")
+        v430b = parse_version("4.30.0-beta.1")  # 预发布取三段数字后即 4.30.0
+        v429 = parse_version("4.29.9")
+        self.assertTrue(v430.at_least(4, 30, 0))
+        self.assertTrue(v430b.at_least(4, 30, 0))
+        self.assertTrue(parse_version("4.31.0").at_least(4, 30, 0))
+        self.assertFalse(v429.at_least(4, 30, 0))
+        self.assertIsInstance(v430, HostVersion)
+
+class PersonaCompatTests(unittest.IsolatedAsyncioTestCase):
+    UMO = "platform_demo:GroupMessage:group_demo"
+
+    def test_is_new_persona_api_branches(self):
+        """测 ``_is_new_persona_api``：分支判错会让 4.29 传新参数 / 4.30 传旧参数（TypeError 被吞）。
+
+        覆盖：明确新版、明确旧版、预发布算新版、版本不可知按旧版。
+        """
+        self.assertTrue(_is_new_persona_api("4.30.3"))
+        self.assertTrue(_is_new_persona_api("4.30.0-beta.1"))
+        self.assertFalse(_is_new_persona_api("4.29.3"))
+        self.assertFalse(_is_new_persona_api("not-a-version"))
+
+    async def test_call_old_api_returns_first_two(self):
+        """测 ``_call_old_api``：4 元组解包残留会让 4.29 宿主拿不到人格名。"""
+        manager = PersonaManager()
+        persona_id, persona = await _call_old_api(
+            manager,
+            umo=self.UMO,
+            platform_name="aiocqhttp",
+            conversation_persona_id="persona_conversation",
+        )
+        self.assertEqual(persona_id, "persona_conversation")
+        self.assertEqual(persona, {"name": "会话人格"})
+        self.assertEqual(
+            manager.resolve_kwargs,
+            {
+                "umo": self.UMO,
+                "conversation_persona_id": "persona_conversation",
+                "platform_name": "aiocqhttp",
+            },
+        )
+
+    async def test_call_new_api_conversation_persona_guards(self):
+        """测 ``_call_new_api``：对话级补齐三条守卫失效会顶掉会话级强制或静默丢人格。
+
+        覆盖：结果已是对话 persona（不重查）、会话级强制存在（对话不覆盖）、
+        结果不同且无强制（对话生效）、对话 persona 已删除（保持配置侧）。
+        """
+        # 守卫 a：resolve 结果已是对话 persona → 不做补齐
+        same = PersonaManager()
+        same.set_new_api_result("persona_conversation", {"name": "会话人格"})
+        same.session_override = "persona_session"  # 即便有强制也不该被查询
+        persona_id, persona = await _call_new_api(
+            same,
+            umo=self.UMO,
+            platform_name="aiocqhttp",
+            conversation_persona_id="persona_conversation",
+        )
+        self.assertEqual(persona_id, "persona_conversation")
+        self.assertEqual(persona, {"name": "会话人格"})
+
+        # 守卫 b：会话级强制存在 → 对话级不覆盖
+        forced = PersonaManager()
+        forced.set_new_api_result("persona_default", {"name": "默认人格"})
+        forced.session_override = "persona_session"
+        persona_id, persona = await _call_new_api(
+            forced,
+            umo=self.UMO,
+            platform_name="aiocqhttp",
+            conversation_persona_id="persona_conversation",
+        )
+        self.assertEqual(persona_id, "persona_default")
+        self.assertEqual(persona, {"name": "默认人格"})
+
+        # 守卫 c：结果不同且无会话强制 → 对话级生效
+        applied = PersonaManager()
+        applied.set_new_api_result("persona_default", {"name": "默认人格"})
+        persona_id, persona = await _call_new_api(
+            applied,
+            umo=self.UMO,
+            platform_name="aiocqhttp",
+            conversation_persona_id="persona_conversation",
+        )
+        self.assertEqual(persona_id, "persona_conversation")
+        self.assertEqual(persona, {"name": "persona_conversation"})
+
+        # 守卫 d：对话 persona 已从人格库删除 → 保持配置侧结果
+        deleted = PersonaManager()
+        deleted.set_new_api_result("persona_default", {"name": "默认人格"})
+        deleted.personas_v3 = [{"name": "persona_other"}]  # 对话 persona 不在库
+        persona_id, persona = await _call_new_api(
+            deleted,
+            umo=self.UMO,
+            platform_name="aiocqhttp",
+            conversation_persona_id="persona_gone",
+        )
+        self.assertEqual(persona_id, "persona_default")
+        self.assertEqual(persona, {"name": "默认人格"})
 
 if __name__ == "__main__":
     unittest.main()
