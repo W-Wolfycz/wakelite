@@ -1,15 +1,17 @@
-"""当前会话 Persona 解析适配：session 强制 > conversation persona > 会话默认。
+"""
+当前会话 Persona 解析适配：session 强制 > conversation persona > 会话默认。
 
 AstrBot 4.30 改了 ``PersonaManager.resolve_selected_persona`` 的签名与返回值：
 
-===========  ===================================================  ==========================
-             4.29 及更早                                         4.30+
-===========  ===================================================  ==========================
-签名         (umo, conversation_persona_id, platform_name,        (umo, platform_name)
+===========  ===================================================  ==========================4.29
+及更早 4.30+==============================================================
+==========================签名(umo,conversation_persona_id, platform_name,        (umo,
+platform_name)
              provider_settings=)
 返回         4 元组 (id, persona, force_id, use_webchat)          3 元组 (id, persona, use_webchat)
-对话级       宿主内部处理                                         需调用方自行补齐
-===========  ===================================================  ==========================
+对话级
+宿主内部处理需调用方自行补齐========================================================================
+================
 
 按宿主版本分支，而不是靠 TypeError 试探——版本解析函数有单测，分支差异一眼可读。
 4.30 的 resolve 会把会话级覆盖（session_overrides）折进返回值，因此只要该覆盖存在，
@@ -37,7 +39,8 @@ def _tag() -> str:
 
 
 def _override_reader(manager: Any) -> Any | None:
-    """选一个能读会话覆盖的入口；读不到返回 None。
+    """
+    选一个能读会话覆盖的入口；读不到返回 None。
 
     优先用宿主内部同源实现 ``astrbot.core.session_overrides.get_overrides``（语义与
     ``resolve_selected_persona`` 一致）；宿主没有该模块时退回 ``manager.acm.get_overrides``。
@@ -54,7 +57,8 @@ def _override_reader(manager: Any) -> Any | None:
 
 
 async def _session_persona_override(manager: Any, umo: str) -> str | None:
-    """读 4.30 的会话级强制人格；读不到（旧版/结构变化/异常）一律当没有。
+    """
+    读 4.30 的会话级强制人格；读不到（旧版/结构变化/异常）一律当没有。
 
     4.30 的 resolve 会把这份覆盖折进返回值，所以只要它存在，对话级 persona 就不该再覆盖。
     """
@@ -80,12 +84,13 @@ async def _session_persona_override(manager: Any, umo: str) -> str | None:
 
 
 def _is_new_persona_api(host_version: str | None = None) -> bool:
-    """宿主是否使用 4.30+ 的 resolve_selected_persona 签名。
+    """
+    宿主是否使用 4.30+ 的 resolve_selected_persona 签名。
 
     ``host_version`` 传版本串可覆盖宿主探测（测试与诊断用）；不传则读真实宿主。
     版本解析不出来时按 4.29 分支处理并记 WARNING——不为宿主形态做防御性探测：
-    签名探测会被 ``**kwargs`` 转发误判成新版，再静默丢掉对话级人格，比直接按旧版
-    走（旧版多传参在 4.30 上会 TypeError 暴露）更难发现。
+    签名探测会被 ``**kwargs`` 转发误判成新版，再静默丢掉对话级人格，
+    比直接按旧版走（旧版多传参在 4.30 上会 TypeError 暴露）更难发现。
     """
     if host_version is not None:
         version = parse_version(host_version)
@@ -178,10 +183,11 @@ def _apply_conversation_persona(
     persona: Any | None,
     conversation_persona_id: str,
 ) -> tuple[str | None, Any | None]:
-    """4.30 下补齐对话级 persona：仅当解析结果还不是它时才覆盖。
+    """
+    4.30 下补齐对话级 persona：仅当解析结果还不是它时才覆盖。
 
-    4.30 的 resolve 已经把 session 强制（config_overrides）折进了配置值，所以这里只在
-    "结果与对话 persona 不同"时才让对话级生效，避免顶掉会话级强制。
+    4.30 的 resolve 已经把 session 强制（config_overrides）折进了配置值，
+    所以这里只在"结果与对话 persona 不同"时才让对话级生效，避免顶掉会话级强制。
     对话里记的 persona 已删除时保持配置侧结果，不许静默变空人格。
     """
     if persona_id == conversation_persona_id:

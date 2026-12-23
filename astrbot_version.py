@@ -1,4 +1,5 @@
-"""AstrBot 宿主版本解析。
+"""
+AstrBot 宿主版本解析。
 
 做一件事：把宿主 ``astrbot.__version__`` 解析成可比较的三段数字，并给出阈值判断。
 不依赖 ``importlib.metadata``（AstrBot 是目录部署，未必装了 dist-info）。
@@ -41,7 +42,8 @@ class HostVersion(NamedTuple):
 
 
 def parse_version(text: object) -> HostVersion | None:
-    """把版本串解析成 ``HostVersion``；无法解析返回 None。
+    """
+    把版本串解析成 ``HostVersion``；无法解析返回 None。
 
     解析失败返回 None 而不是抛异常：调用方拿到 None 应当走"最保守"的那条分支，
     所以这里不吞掉"版本缺失"这件事——``read_host_version`` 会把它记进日志。
@@ -60,7 +62,8 @@ def parse_version(text: object) -> HostVersion | None:
 
 
 def read_host_version() -> HostVersion | None:
-    """读当前宿主版本；解析失败返回 None。
+    """
+    读当前宿主版本；解析失败返回 None。
 
     最简读法：插件本就运行在 AstrBot 内，``astrbot`` 必然可导入，
     不为导入失败或属性缺失做兜底——读不到就让 AttributeError 抛出来。

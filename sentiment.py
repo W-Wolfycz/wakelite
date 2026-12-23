@@ -6,7 +6,8 @@ import jieba
 
 
 class Sentiment:
-    """文本情绪/意图打分（ASK / BORED 两类）。
+    """
+    文本情绪/意图打分（ASK / BORED 两类）。
     - jieba 分词 → 词表匹配（weight × intensity）
     - 否定词衰减、反问句衰减、关键词密度增强
     - Sigmoid 归一化到 0-1
